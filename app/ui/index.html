@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ESP32 USB Gateway</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <div class="name">Finnlytics</div>
+      <div class="sub">ESP32 USB Gateway</div>
+    </div>
+    <nav>
+      <button data-view="device" class="active"><span class="dot"></span>Dongle</button>
+      <button data-view="wifi"><span class="dot"></span>Wi-Fi</button>
+      <button data-view="uplink"><span class="dot"></span>Uplink</button>
+      <button data-view="filters"><span class="dot"></span>Filters</button>
+      <button data-view="live"><span class="dot"></span>Live</button>
+      <button data-view="help"><span class="dot"></span>Help</button>
+    </nav>
+    <div class="foot">Open source, MIT licence.<br />Works with any BLE tag.</div>
+  </aside>
+
+  <main>
+    <header class="top">
+      <h1 id="title">Dongle</h1>
+      <span id="connPill" class="pill">Not connected</span>
+    </header>
+
+    <!-- Dongle -->
+    <section class="view active" id="view-device">
+      <div class="card">
+        <h2>Connection</h2>
+        <p class="hint">Plug the ESP32 dongle into a USB port and pick it below. Ports that look like an ESP32 are listed first.</p>
+        <div class="row">
+          <div><label for="port">Serial port</label><select id="port"></select></div>
+          <button class="btn ghost shrink" id="refreshPorts">Refresh</button>
+          <button class="btn shrink" id="connectBtn">Connect</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Status</h2>
+        <p class="hint" id="deviceHint">Connect a dongle to see what it's doing.</p>
+        <div class="grid" id="stats"></div>
+      </div>
+
+      <div class="card">
+        <h2>Firmware</h2>
+        <p class="hint">Installs the gateway firmware on a new dongle, or updates one that already has it. Settings saved on the dongle are kept.</p>
+        <div class="actions" style="margin-top:0">
+          <button class="btn" id="flashBtn">Install firmware</button>
+          <span class="muted" id="flashMsg" style="align-self:center"></span>
+        </div>
+        <div class="progress"><div id="flashBar"></div></div>
+      </div>
+    </section>
+
+    <!-- Wi-Fi -->
+    <section class="view" id="view-wifi">
+      <div class="card">
+        <h2>Saved networks</h2>
+        <p class="hint">The dongle joins the strongest of these it can see, and moves to another if one drops.</p>
+        <div class="list" id="savedNets"></div>
+      </div>
+      <div class="card">
+        <h2>Add a network</h2>
+        <p class="hint">The ESP32 only uses 2.4 GHz Wi-Fi. It can't get past a sign-in page (hotels, coffee shops) or join WPA2-Enterprise networks. For those, forward through this computer instead (Uplink).</p>
+        <div class="row">
+          <div><label for="ssid">Network name</label><input id="ssid" autocomplete="off" /></div>
+          <div><label for="wifiPass">Password</label><input id="wifiPass" type="password" autocomplete="off" /></div>
+          <button class="btn shrink" id="addNet">Add</button>
+        </div>
+        <div class="actions"><button class="btn ghost" id="scanWifi">Scan for networks</button><span class="muted" id="scanMsg" style="align-self:center"></span></div>
+        <div class="list" id="scanList" style="margin-top:12px"></div>
+      </div>
+    </section>
+
+    <!-- Uplink -->
+    <section class="view" id="view-uplink">
+      <div class="card">
+        <h2>Post from the dongle</h2>
+        <p class="hint">Over Wi-Fi, the dongle posts what it hears to this address every interval, as JSON. Use https:// where you can.</p>
+        <label for="url">Endpoint URL</label>
+        <input id="url" placeholder="https://example.com/ble/sightings" />
+        <div class="row">
+          <div><label for="apiKey">API key (sent as a Bearer token)</label><input id="apiKey" type="password" placeholder="Not set" /></div>
+          <div style="flex:0 0 160px"><label for="interval">Interval (seconds)</label><input id="interval" type="number" min="1" max="3600" value="10" /></div>
+        </div>
+        <label class="toggle"><input type="checkbox" id="uplinkEnabled" checked /> Posting switched on</label>
+        <div class="actions">
+          <button class="btn" id="saveUplink">Save to dongle</button>
+          <button class="btn ghost" id="uploadNow">Send now</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Forward through this computer</h2>
+        <p class="hint">For when the dongle can't use Wi-Fi: this app posts what the dongle hears over USB, in the same format. Switch the dongle's own posting off if both point at the same place, or you'll get everything twice.</p>
+        <label for="fwdUrl">Endpoint URL</label>
+        <input id="fwdUrl" placeholder="https://example.com/ble/sightings" />
+        <div class="row">
+          <div><label for="fwdKey">API key</label><input id="fwdKey" type="password" /></div>
+          <div style="flex:0 0 160px"><label for="fwdInterval">Interval (seconds)</label><input id="fwdInterval" type="number" min="1" value="10" /></div>
+        </div>
+        <label class="toggle"><input type="checkbox" id="fwdEnabled" /> Forward from this computer</label>
+        <div class="actions"><button class="btn" id="saveFwd">Save</button><span class="muted" id="fwdStatus" style="align-self:center"></span></div>
+      </div>
+
+      <div class="card">
+        <h2>What gets posted</h2>
+        <p class="hint">One entry per tag and frame type since the last post, with the latest raw bytes. Your server decodes them.</p>
+        <pre class="mono" style="margin:0;color:var(--surface-300);white-space:pre-wrap">{
+  "gateway": { "id": "b4a64a2340b0", "fw": "0.1.0", "uptime_ms": 81234,
+               "wifi_rssi": -48, "dropped": 0, "time": "2026-12-10T13:20:00.000Z" },
+  "sightings": [
+    { "mac": "c3:00:00:68:84:1e", "addr_type": "random", "rssi": -61, "rssi_max": -58,
+      "count": 4, "first_ms": 72110, "last_ms": 80950,
+      "first_seen": "2026-12-10T13:19:51.000Z", "last_seen": "2026-12-10T13:19:59.840Z",
+      "raw": "02010613ff3906ca0320155b0380008000800011921dff" }
+  ]
+}</pre>
+      </div>
+    </section>
+
+    <!-- Filters -->
+    <section class="view" id="view-filters">
+      <div class="card">
+        <h2>What to keep</h2>
+        <p class="hint">Anything weaker than the minimum signal is ignored. If you fill in any of the lists, the dongle only keeps adverts that match at least one entry. Leave them all empty to keep everything.</p>
+        <label for="minRssi">Minimum signal: <span id="minRssiVal">-100</span> dBm</label>
+        <input id="minRssi" type="range" min="-110" max="-30" value="-100" style="padding:0" />
+        <label for="companies">Manufacturer IDs (hex, comma separated)</label>
+        <input id="companies" placeholder="0639, 004c" />
+        <label for="services">16-bit service UUIDs (hex)</label>
+        <input id="services" placeholder="feaa, ffe1" />
+        <label for="prefixes">Address prefixes</label>
+        <input id="prefixes" placeholder="c3:00:00, ac:23:3f" />
+        <div class="actions">
+          <button class="btn" id="saveFilter">Save to dongle</button>
+          <button class="btn ghost" id="presetAll">Keep everything</button>
+          <button class="btn ghost" id="presetBeacons">Beacons only</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live -->
+    <section class="view" id="view-live">
+      <div class="card">
+        <div class="row" style="align-items:center">
+          <div><h2 style="margin:0">Heard in the last minute</h2><p class="hint" style="margin:4px 0 0" id="liveCount">Nothing yet.</p></div>
+          <div style="flex:0 0 260px"><input id="liveSearch" placeholder="Search address, kind or bytes" /></div>
+        </div>
+        <table style="margin-top:12px">
+          <thead><tr><th>Address</th><th>Kind</th><th>RSSI</th><th>Seen</th><th>Last</th><th>Raw</th></tr></thead>
+          <tbody id="liveBody"></tbody>
+        </table>
+      </div>
+    </section>
+    <!-- Help -->
+    <section class="view help" id="view-help">
+      <div class="card">
+        <h2>Setting up a dongle</h2>
+        <ol>
+          <li>Plug the dongle into this computer. On <b>Dongle</b>, pick its port and press <b>Install firmware</b>. It takes about a minute, then the app connects by itself.</li>
+          <li>On <b>Wi-Fi</b>, press <b>Scan for networks</b>, pick a network and type its password. Add more than one if the dongle will move between sites.</li>
+          <li>On <b>Uplink</b>, enter the address that should receive the data and its API key, then <b>Save to dongle</b>.</li>
+          <li>On <b>Filters</b>, narrow it down to the tags you care about. <b>Live</b> shows what it can hear, so you can check before you save.</li>
+          <li>Unplug it and plug it into any USB charger where you want a gateway. It keeps its settings.</li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <h2>Buying dongles</h2>
+        <p>Any ESP32 with 4 MB of flash works. The cheapest are USB dongles from AliExpress, usually under $5. Search for <code>ESP32 USB Dongle CH343P 4MB</code>. They have an ESP32-PICO-D4 chip and plug straight into a laptop or charger.</p>
+        <p>For tags to test with, Minew sell small quantities on their store at <code>minewstore.com</code>.</p>
+      </div>
+
+      <div class="card">
+        <h2>What the status means</h2>
+        <dl>
+          <dt>Posting</dt><dd>The dongle is on Wi-Fi and its last post got a 2xx reply.</dd>
+          <dt>Waiting to send</dt><dd>Tags heard since the last successful post. If this keeps growing, the endpoint isn't accepting posts: check the Last post box for the error.</dd>
+          <dt>Dropped</dt><dd>Adverts the dongle couldn't keep, because too many arrived at once or posts kept failing and memory filled up. Tighten the filters to bring it down.</dd>
+          <dt>Clock</dt><dd>Set once the dongle has reached a time server over Wi-Fi. Until then, posts carry times since start-up only.</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>When something doesn't work</h2>
+        <dl>
+          <dt>The dongle isn't in the port list</dt><dd>Try another cable or port: some cables only carry power. Older versions of Windows need the WCH CH343 driver.</dd>
+          <dt>Installing the firmware fails</dt><dd>Close anything else that has the port open, such as a serial monitor, unplug the dongle, plug it back in and try again.</dd>
+          <dt>It won't join Wi-Fi</dt><dd>The ESP32 only uses 2.4 GHz. It can't get past a sign-in page or join WPA2-Enterprise networks. Use a phone hotspot to test, or forward through this computer (Uplink).</dd>
+          <dt>Posts fail with "connection refused"</dt><dd>Check the URL and that the server accepts HTTPS from outside your network. The dongle checks certificates against public certificate authorities, so a self-signed certificate is refused.</dd>
+          <dt>A tag is missing from Live</dt><dd>Check the filters and the minimum signal. Some tags only advertise every few seconds, and some need a battery tab pulled or a button pressed before they start.</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>Security</h2>
+        <p>Use https:// and give each dongle its own API key that can only post sightings, so you can revoke it if a dongle goes missing. Anyone holding a dongle can read its Wi-Fi passwords and key.</p>
+        <p>Bluetooth adverts aren't authenticated. Anyone nearby can copy or replay a tag's adverts, and the gateway forwards what it hears. If your application has to be sure a tag was really there, you need tags and gateways built for that, such as System Loco's.</p>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

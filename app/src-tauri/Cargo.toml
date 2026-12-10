@@ -1,0 +1,17 @@
+[package]
+name = "esp32-usb-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "Set up and watch an ESP32 BLE gateway dongle"
+license = "MIT"
+
+[dependencies]
+espflash = { version = "4.7.0", default-features = false, features = ["serialport"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serialport = "4.10.1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "blocking", "rustls"] }
+tauri = "2"
+
+[build-dependencies]
+tauri-build = "2"

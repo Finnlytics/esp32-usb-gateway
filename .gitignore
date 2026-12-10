@@ -1,0 +1,6 @@
+firmware/build/
+firmware/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+.DS_Store
+firmware/esp32-usb-gateway/build/
