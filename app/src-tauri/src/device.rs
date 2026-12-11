@@ -152,6 +152,10 @@ fn handle_line(app: &AppHandle, line: &[u8], live: &mut HashMap<String, Seen>, f
             );
             let _ = app.emit("device", msg);
         }
+        Some("event") => {
+            forward.device_event(msg["event"].clone());
+            let _ = app.emit("device", msg);
+        }
         _ => {
             let _ = app.emit("device", msg);
         }

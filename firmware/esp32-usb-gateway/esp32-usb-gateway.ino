@@ -13,12 +13,14 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <WiFiMulti.h>
+#include <deque>
 #include <esp_bt.h>
+#include <esp_system.h>
 #include <map>
 #include <time.h>
+#include <vector>
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
 static const size_t MAX_RAW = 64;          // legacy adverts are 31 bytes, plus scan response
 static const size_t QUEUE_LEN = 128;       // adverts buffered between the radio task and loop()
@@ -27,7 +29,15 @@ static const size_t MAX_BATCH = 100;       // sightings per POST
 static const size_t MAX_NETWORKS = 8;
 static const size_t MAX_FILTER = 16;
 static const uint32_t STATUS_EVERY_MS = 5000;
-static const uint32_t WIFI_RETRY_MS = 15000;
+static const uint32_t WIFI_RETRY_MS = 15000;      // between attempts to join a network
+static const uint32_t WIFI_STEP_MS = 15000;       // longest a scan or a join may take
+static const size_t MAX_EVENTS = 32;              // audit events held until posted
+static const uint32_t BACKOFF_MIN_MS = 10000;     // first wait after a failed post
+static const uint32_t BACKOFF_MAX_MS = 300000;    // longest wait between retries
+static const uint32_t RETRY_AFTER_MAX_S = 3600;   // cap on a server's Retry-After
+static const uint32_t DRAIN_GAP_MS = 250;         // between posts while catching up
+static const uint32_t STUCK_REBOOT_MS = 30UL * 60 * 1000;  // reboot after this long stuck
+static const uint32_t REJECTS_BEFORE_REFUSED = 3; // single sightings rejected in a row
 
 // ---------------------------------------------------------------------------
 // Settings, kept in NVS as one JSON document.
@@ -84,19 +94,53 @@ struct Sighting {
   uint32_t firstMs;
   uint32_t lastMs;
   String raw;
+  uint32_t seq;  // arrival order: posted oldest first, and the oldest is dropped when full
 };
+
+// An audit event: what the dongle did and why, posted with the sightings.
+struct Event {
+  uint32_t seq;
+  uint32_t ms;
+  const char *type;
+  String data;  // a JSON object, or empty
+};
+
+enum UplinkState { UPLINK_OK, UPLINK_RETRYING, UPLINK_REFUSED };
+enum WifiStep { WIFI_IDLE, WIFI_SCANNING, WIFI_JOINING };
 
 static QueueHandle_t advQueue;
 static volatile uint32_t droppedQueue = 0;
 static uint32_t droppedFull = 0;
 static std::map<String, Sighting> pending;
+static std::map<uint32_t, String> arrivals;  // seq to pending key, oldest first
+static uint32_t nextSeq = 0;
+static bool bufferFull = false;
+static uint32_t droppedAtFull = 0;
+
+static std::deque<Event> events;
+static uint32_t eventSeq = 0, eventsLost = 0;
 
 static BLEScan scan;
-static WiFiMulti wifiMulti;
 static String gatewayId;
+static uint32_t bootCount = 0;
+static const char *resetReason = "unknown";
 
-static uint32_t lastUploadMs = 0, lastStatusMs = 0, lastWifiTryMs = 0;
-static uint32_t batchesSent = 0, sightingsSent = 0, uploadFailures = 0;
+// Survives a software restart, so the next boot can say why it happened.
+static const uint32_t REBOOT_MAGIC = 0x52425431;
+RTC_NOINIT_ATTR static uint32_t rebootMagic;
+RTC_NOINIT_ATTR static char rebootReason[24];
+static String lastRebootReason;
+
+static uint32_t lastStatusMs = 0, lastWifiTryMs = 0, wifiStepMs = 0, wifiDownSinceMs = 0;
+static WifiStep wifiStep = WIFI_IDLE;
+static bool wifiUp = false, wifiNoneSeen = false;
+
+static UplinkState uplinkState = UPLINK_OK;
+static bool attempted = false;
+static uint32_t lastAttemptMs = 0, waitMs = 0;
+static uint32_t failStreak = 0, streakStartMs = 0, rejectStreak = 0, retryAfterS = 0;
+static size_t batchLimit = MAX_BATCH;
+static uint32_t batchesSent = 0, sightingsSent = 0, uploadFailures = 0, rejected = 0;
 static int lastHttpCode = 0;
 static String lastError;
 static uint32_t lastOkMs = 0;
@@ -264,11 +308,8 @@ static void saveSettings() {
 }
 
 static void rebuildWifi() {
-  wifiMulti.APlistClean();
-  for (size_t i = 0; i < settings.networkCount; i++)
-    wifiMulti.addAP(settings.networks[i].ssid.c_str(),
-                    settings.networks[i].password.length() ? settings.networks[i].password.c_str() : nullptr);
   WiFi.disconnect();
+  wifiStep = WIFI_IDLE;
   lastWifiTryMs = 0;
 }
 
@@ -349,15 +390,26 @@ static void sendStatus() {
   JsonObject u = doc["uplink"].to<JsonObject>();
   u["configured"] = settings.url.length() > 0;
   u["enabled"] = settings.uplinkEnabled;
+  u["state"] = uplinkState == UPLINK_OK ? "ok" : uplinkState == UPLINK_RETRYING ? "retrying" : "refused";
   u["batches_sent"] = batchesSent;
   u["sightings_sent"] = sightingsSent;
   u["failures"] = uploadFailures;
+  u["fail_streak"] = failStreak;
+  u["rejected"] = rejected;
   u["last_http_code"] = lastHttpCode;
   if (lastError.length()) u["last_error"] = lastError;
   if (lastOkMs) u["last_ok_ago_ms"] = millis() - lastOkMs;
+  if (attempted) {
+    uint32_t since = millis() - lastAttemptMs;
+    u["next_post_ms"] = since >= waitMs ? 0 : waitMs - since;
+  }
+  if (retryAfterS) u["retry_after_s"] = retryAfterS;
   doc["pending"] = pending.size();
   doc["dropped_queue"] = droppedQueue;
   doc["dropped_full"] = droppedFull;
+  doc["events_pending"] = events.size();
+  doc["boot_count"] = bootCount;
+  doc["reset_reason"] = resetReason;
   send(doc);
 }
 
@@ -383,9 +435,84 @@ static void ack(const char *cmd, bool ok, const char *error = nullptr) {
 }
 
 // ---------------------------------------------------------------------------
+// Audit events. Each one is printed over USB at once and posted with the next
+// batch. The oldest are dropped when more than MAX_EVENTS are waiting.
+
+static void eventToJson(const Event &e, JsonObject o) {
+  o["boot"] = bootCount;
+  o["seq"] = e.seq;
+  o["type"] = e.type;
+  o["ms"] = e.ms;
+  if (timeSynced()) o["at"] = iso(unixMs(e.ms));
+  if (e.data.length()) o["data"] = serialized(e.data);
+}
+
+static void addEvent(const char *type, JsonDocument *data = nullptr) {
+  if (events.size() >= MAX_EVENTS) {
+    events.pop_front();
+    eventsLost++;
+  }
+  Event e{eventSeq++, millis(), type, ""};
+  if (data) serializeJson(*data, e.data);
+  events.push_back(e);
+  JsonDocument doc;
+  doc["type"] = "event";
+  eventToJson(e, doc["event"].to<JsonObject>());
+  send(doc);
+}
+
+static void rebootFor(const char *why) {
+  strncpy(rebootReason, why, sizeof rebootReason - 1);
+  rebootReason[sizeof rebootReason - 1] = 0;
+  rebootMagic = REBOOT_MAGIC;
+  logf("rebooting: %s", why);
+  Serial.flush();
+  delay(100);
+  ESP.restart();
+}
+
+static const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "power_on";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "interrupt_watchdog";
+    case ESP_RST_TASK_WDT: return "task_watchdog";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    default: return "unknown";
+  }
+}
+
+// Called whenever the uplink settings change, so a fix takes effect at once.
+static void resetUplink() {
+  uplinkState = UPLINK_OK;
+  failStreak = 0;
+  rejectStreak = 0;
+  retryAfterS = 0;
+  batchLimit = MAX_BATCH;
+  waitMs = 0;
+}
+
+static void configChanged(const char *cmd, const char *detail = nullptr) {
+  JsonDocument d;
+  d["cmd"] = cmd;
+  if (detail) d["detail"] = detail;
+  addEvent("config_changed", &d);
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 
 static void scanWifi() {
+  // Let a scan started by keepWifi() finish first, then start that step again.
+  for (int i = 0; i < 200 && WiFi.scanComplete() == WIFI_SCAN_RUNNING; i++) delay(50);
+  if (wifiStep == WIFI_SCANNING) {
+    wifiStep = WIFI_IDLE;
+    lastWifiTryMs = 0;
+  }
   int n = WiFi.scanNetworks();
   JsonDocument doc;
   doc["type"] = "wifi_scan";
@@ -431,6 +558,7 @@ static void handleCommand(const String &line) {
     }
     settings.networks[i] = {ssid, pass};
     saveSettings();
+    configChanged(cmd, ssid.c_str());
     rebuildWifi();
     ack(cmd, true);
     sendConfig();
@@ -441,6 +569,7 @@ static void handleCommand(const String &line) {
       if (settings.networks[i].ssid != ssid) settings.networks[j++] = settings.networks[i];
     settings.networkCount = j;
     saveSettings();
+    configChanged(cmd, ssid.c_str());
     rebuildWifi();
     ack(cmd, true);
     sendConfig();
@@ -455,11 +584,14 @@ static void handleCommand(const String &line) {
     if (doc["interval_s"].is<int>()) settings.intervalS = constrain(doc["interval_s"].as<int>(), 1, 3600);
     if (doc["enabled"].is<bool>()) settings.uplinkEnabled = doc["enabled"];
     saveSettings();
+    resetUplink();
+    configChanged(cmd, settings.url.c_str());
     ack(cmd, true);
     sendConfig();
   } else if (!strcmp(cmd, "set_filter")) {
     applyFilter(doc.as<JsonVariant>());
     saveSettings();
+    configChanged(cmd);
     ack(cmd, true);
     sendConfig();
   } else if (!strcmp(cmd, "set_serial")) {
@@ -467,17 +599,15 @@ static void handleCommand(const String &line) {
     saveSettings();
     ack(cmd, true);
   } else if (!strcmp(cmd, "upload_now")) {
-    lastUploadMs = 0;
+    waitMs = 0;
     ack(cmd, true);
   } else if (!strcmp(cmd, "reboot")) {
     ack(cmd, true);
-    delay(100);
-    ESP.restart();
+    rebootFor("command");
   } else if (!strcmp(cmd, "factory_reset")) {
     prefs.clear();
     ack(cmd, true);
-    delay(100);
-    ESP.restart();
+    rebootFor("factory_reset");
   } else {
     ack(cmd, false, "unknown command");
   }
@@ -506,6 +636,19 @@ static String frameKey(const Adv &a) {
   return String(a.mac) + "/" + String(a.len) + "/" + hex(a.data, k);
 }
 
+// The buffer is first in, first out: when it's full, the oldest sighting goes.
+static void dropOldest() {
+  auto o = arrivals.begin();
+  pending.erase(o->second);
+  arrivals.erase(o);
+  if (!bufferFull) {
+    bufferFull = true;
+    droppedAtFull = droppedFull;
+    addEvent("buffer_full");
+  }
+  droppedFull++;
+}
+
 static void takeAdvert(const Adv &a) {
   String raw = hex(a.data, a.len);
   if (settings.serialStream) {
@@ -524,11 +667,10 @@ static void takeAdvert(const Adv &a) {
   String key = frameKey(a);
   auto it = pending.find(key);
   if (it == pending.end()) {
-    if (pending.size() >= MAX_PENDING) {
-      droppedFull++;
-      return;
-    }
-    pending[key] = {String(a.mac), a.addrType, a.rssi, a.rssi, 1, a.ms, a.ms, raw};
+    if (pending.size() >= MAX_PENDING) dropOldest();
+    uint32_t seq = nextSeq++;
+    pending[key] = {String(a.mac), a.addrType, a.rssi, a.rssi, 1, a.ms, a.ms, raw, seq};
+    arrivals[seq] = key;
   } else {
     Sighting &s = it->second;
     s.rssiLast = a.rssi;
@@ -542,23 +684,75 @@ static void takeAdvert(const Adv &a) {
 // ---------------------------------------------------------------------------
 // Uplink
 
-static void upload() {
-  if (WiFi.status() != WL_CONNECTED) return;
+static void forget(uint32_t seq) {
+  auto a = arrivals.find(seq);
+  if (a == arrivals.end()) return;
+  pending.erase(a->second);
+  arrivals.erase(a);
+}
 
+// True while sightings older than one interval are waiting: a backlog to catch up on.
+static bool behind(uint32_t now) {
+  if (arrivals.empty()) return false;
+  const Sighting &s = pending[arrivals.begin()->second];
+  return now - s.firstMs >= settings.intervalS * 1000;
+}
+
+// Exponential backoff from the interval (at least 10 s) up to 5 minutes, with
+// 20% jitter so a building full of gateways doesn't retry in step.
+static uint32_t backoffMs() {
+  uint32_t ms = max(settings.intervalS * 1000, BACKOFF_MIN_MS);
+  uint32_t cap = max(settings.intervalS * 1000, BACKOFF_MAX_MS);
+  for (uint32_t i = 1; i < failStreak && ms < cap; i++) ms *= 2;
+  ms = min(ms, cap);
+  uint32_t spread = ms / 5;
+  return ms - spread + esp_random() % (2 * spread + 1);
+}
+
+static void uplinkFailed(int code, UplinkState state) {
+  uint32_t now = millis();
+  uploadFailures++;
+  lastError = code < 0 ? HTTPClient::errorToString(code) : ("HTTP " + String(code));
+  if (failStreak++ == 0) {
+    streakStartMs = now;
+    JsonDocument d;
+    d["code"] = code;
+    d["error"] = lastError;
+    addEvent("uplink_down", &d);
+  }
+  if (state == UPLINK_REFUSED && uplinkState != UPLINK_REFUSED) {
+    JsonDocument d;
+    d["code"] = code;
+    addEvent("uplink_refused", &d);
+  }
+  uplinkState = state;
+  waitMs = state == UPLINK_REFUSED ? BACKOFF_MAX_MS : backoffMs();
+}
+
+// Posts the oldest sightings, and decides when to post next from the reply:
+//   2xx                  sent. Post again soon if there's a backlog, else at the interval.
+//   no reply, 408, 429, 5xx   retry with exponential backoff.
+//   400, 413, 422        the server rejects this batch: halve it to find the sighting it
+//                        won't take, and drop that one.
+//   anything else        a problem with the URL or the key: retry every 5 minutes.
+// A Retry-After header (seconds) on any reply holds the next post off at least that long.
+static void upload() {
   JsonDocument doc;
   JsonObject g = doc["gateway"].to<JsonObject>();
   g["id"] = gatewayId;
   g["fw"] = FW_VERSION;
+  g["boot"] = bootCount;
   g["uptime_ms"] = millis();
   g["wifi_rssi"] = WiFi.RSSI();
   g["dropped"] = droppedQueue + droppedFull;
+  g["rejected"] = rejected;
   if (timeSynced()) g["time"] = iso(unixMs(millis()));
 
   JsonArray arr = doc["sightings"].to<JsonArray>();
-  std::vector<String> keys;
-  for (auto &kv : pending) {
-    if (keys.size() >= MAX_BATCH) break;
-    const Sighting &s = kv.second;
+  std::vector<uint32_t> seqs;
+  for (auto &kv : arrivals) {
+    if (seqs.size() >= batchLimit) break;
+    const Sighting &s = pending[kv.second];
     JsonObject o = arr.add<JsonObject>();
     o["mac"] = s.mac;
     o["addr_type"] = s.addrType == 1 ? "random" : "public";
@@ -572,50 +766,197 @@ static void upload() {
       o["last_seen"] = iso(unixMs(s.lastMs));
     }
     o["raw"] = s.raw;
-    keys.push_back(kv.first);
+    seqs.push_back(kv.first);
   }
+
+  // Events ride along with full batches, so a rejected batch is narrowed down
+  // to sightings alone.
+  size_t eventCount = 0;
+  if (!events.empty() && (batchLimit == MAX_BATCH || seqs.empty())) {
+    JsonArray ev = doc["events"].to<JsonArray>();
+    if (eventsLost) doc["events_lost"] = eventsLost;
+    for (const Event &e : events) eventToJson(e, ev.add<JsonObject>());
+    eventCount = events.size();
+  }
+  if (seqs.empty() && !eventCount) return;
 
   String body;
   serializeJson(doc, body);
+  doc.clear();
 
   HTTPClient http;
   if (settings.url.startsWith("https://")) http.useBuiltinCACertBundle();
   http.setTimeout(8000);
   if (!http.begin(settings.url)) {
+    lastHttpCode = 0;
+    uplinkFailed(0, UPLINK_REFUSED);
     lastError = "bad url";
-    uploadFailures++;
     return;
   }
+  static const char *wanted[] = {"Retry-After"};
+  http.collectHeaders(wanted, 1);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("User-Agent", "finnlytics-esp32-usb-gateway/" FW_VERSION);
   if (settings.apiKey.length()) http.addHeader("Authorization", "Bearer " + settings.apiKey);
   int code = http.POST(body);
+  String retryAfter = code > 0 ? http.header("Retry-After") : "";
   http.end();
   lastHttpCode = code;
+  uint32_t now = millis();
+
   if (code >= 200 && code < 300) {
-    for (auto &k : keys) pending.erase(k);
+    for (uint32_t seq : seqs) forget(seq);
+    for (size_t i = 0; i < eventCount; i++) events.pop_front();
+    if (eventCount) eventsLost = 0;
     batchesSent++;
-    sightingsSent += keys.size();
-    lastOkMs = millis();
+    sightingsSent += seqs.size();
+    lastOkMs = now;
     lastError = "";
-  } else {
+    rejectStreak = 0;
+    if (failStreak) {
+      JsonDocument d;
+      d["failures"] = failStreak;
+      d["down_ms"] = now - streakStartMs;
+      addEvent("uplink_up", &d);
+    }
+    if (bufferFull && pending.size() < MAX_PENDING) {
+      JsonDocument d;
+      d["dropped"] = droppedFull - droppedAtFull;
+      addEvent("buffer_recovered", &d);
+      bufferFull = false;
+    }
+    failStreak = 0;
+    uplinkState = UPLINK_OK;
+    batchLimit = min(batchLimit * 2, MAX_BATCH);
+    waitMs = behind(now) ? DRAIN_GAP_MS : settings.intervalS * 1000;
+  } else if (code < 0 || code == 408 || code == 429 || code >= 500) {
+    uplinkFailed(code, UPLINK_RETRYING);
+  } else if (code == 400 || code == 413 || code == 422) {
     uploadFailures++;
-    lastError = code < 0 ? HTTPClient::errorToString(code) : ("HTTP " + String(code));
+    lastError = "HTTP " + String(code);
+    if (seqs.size() > 1) {
+      batchLimit = max((size_t)1, seqs.size() / 2);
+      waitMs = DRAIN_GAP_MS;
+    } else if (++rejectStreak > REJECTS_BEFORE_REFUSED) {
+      // It turns every sighting away, so the fault is the server's: keep them.
+      uplinkFailed(code, UPLINK_REFUSED);
+    } else {
+      JsonDocument d;
+      d["code"] = code;
+      if (seqs.empty()) {
+        d["events"] = eventCount;
+        for (size_t i = 0; i < eventCount; i++) events.pop_front();
+      } else {
+        const Sighting &s = pending[arrivals[seqs[0]]];
+        d["mac"] = s.mac;
+        d["raw"] = s.raw;
+        forget(seqs[0]);
+        rejected++;
+      }
+      addEvent("rejected", &d);
+      waitMs = DRAIN_GAP_MS;
+    }
+  } else {
+    uplinkFailed(code, UPLINK_REFUSED);
   }
+
+  uint32_t serverWaitS = 0;
+  if (retryAfter.length() && isDigit(retryAfter[0])) serverWaitS = min((uint32_t)retryAfter.toInt(), RETRY_AFTER_MAX_S);
+  if (serverWaitS != retryAfterS) {
+    JsonDocument d;
+    d["seconds"] = serverWaitS;
+    d["code"] = code;
+    addEvent("server_retry_after", &d);
+    retryAfterS = serverWaitS;
+  }
+  if (serverWaitS * 1000 > waitMs) waitMs = serverWaitS * 1000;
 }
 
+// Joins the strongest saved network in range without blocking loop(): an
+// asynchronous scan, then a join that gets WIFI_STEP_MS before trying again.
 static void keepWifi() {
-  if (settings.networkCount == 0) return;
-  if (WiFi.status() == WL_CONNECTED) {
+  uint32_t now = millis();
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (up != wifiUp) {
+    wifiUp = up;
+    JsonDocument d;
+    if (up) {
+      wifiStep = WIFI_IDLE;
+      d["ssid"] = WiFi.SSID();
+      d["rssi"] = WiFi.RSSI();
+      d["down_ms"] = now - wifiDownSinceMs;
+      addEvent("wifi_up", &d);
+    } else {
+      wifiDownSinceMs = now;
+      addEvent("wifi_down");
+    }
+  }
+  if (up) {
     if (!ntpStarted) {
       configTime(0, 0, "pool.ntp.org", "time.google.com");
       ntpStarted = true;
     }
     return;
   }
-  if (millis() - lastWifiTryMs < WIFI_RETRY_MS && lastWifiTryMs != 0) return;
-  lastWifiTryMs = millis();
-  wifiMulti.run(8000);
+  if (settings.networkCount == 0) return;
+
+  switch (wifiStep) {
+    case WIFI_IDLE:
+      if (lastWifiTryMs != 0 && now - lastWifiTryMs < WIFI_RETRY_MS) return;
+      lastWifiTryMs = now;
+      wifiStepMs = now;
+      wifiStep = WIFI_SCANNING;
+      WiFi.scanNetworks(true);
+      return;
+
+    case WIFI_SCANNING: {
+      int n = WiFi.scanComplete();
+      if (n == WIFI_SCAN_RUNNING) {
+        if (now - wifiStepMs > WIFI_STEP_MS) wifiStep = WIFI_IDLE;
+        return;
+      }
+      if (n < 0) {  // the scan failed: try again next time
+        wifiStep = WIFI_IDLE;
+        return;
+      }
+      int best = -1, bestRssi = -1000;
+      for (int i = 0; i < n; i++)
+        for (size_t k = 0; k < settings.networkCount; k++)
+          if (WiFi.SSID(i) == settings.networks[k].ssid && WiFi.RSSI(i) > bestRssi) {
+            best = k;
+            bestRssi = WiFi.RSSI(i);
+          }
+      WiFi.scanDelete();
+      if (best < 0) {
+        if (!wifiNoneSeen) addEvent("wifi_none_in_range");
+        wifiNoneSeen = true;
+        wifiStep = WIFI_IDLE;
+        return;
+      }
+      wifiNoneSeen = false;
+      const SavedNetwork &net = settings.networks[best];
+      WiFi.begin(net.ssid.c_str(), net.password.length() ? net.password.c_str() : nullptr);
+      wifiStepMs = now;
+      wifiStep = WIFI_JOINING;
+      return;
+    }
+
+    case WIFI_JOINING:
+      if (now - wifiStepMs > WIFI_STEP_MS) {
+        WiFi.disconnect();
+        wifiStep = WIFI_IDLE;
+      }
+      return;
+  }
+}
+
+// A restart clears a wedged radio or TLS stack and a fragmented heap. The
+// backlog in memory is lost, and the next boot event says why it happened.
+static void rebootIfStuck(uint32_t now) {
+  if (!settings.uplinkEnabled || !settings.url.length() || settings.networkCount == 0) return;
+  if (!wifiUp && now - wifiDownSinceMs > STUCK_REBOOT_MS) rebootFor("wifi_stuck");
+  if (wifiUp && uplinkState == UPLINK_RETRYING && lastHttpCode < 0 && now - streakStartMs > STUCK_REBOOT_MS)
+    rebootFor("uplink_stuck");
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +991,15 @@ void setup() {
 
   prefs.begin("gw", false);
   loadSettings();
+  bootCount = prefs.getUInt("boots", 0) + 1;
+  prefs.putUInt("boots", bootCount);
+  esp_reset_reason_t why = esp_reset_reason();
+  resetReason = resetReasonName(why);
+  if (why == ESP_RST_SW && rebootMagic == REBOOT_MAGIC) {
+    rebootReason[sizeof rebootReason - 1] = 0;
+    lastRebootReason = rebootReason;
+  }
+  rebootMagic = 0;
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -662,6 +1012,12 @@ void setup() {
 
   sendHello();
   sendConfig();
+
+  JsonDocument d;
+  d["fw"] = FW_VERSION;
+  d["reset_reason"] = resetReason;
+  if (lastRebootReason.length()) d["reboot_reason"] = lastRebootReason;
+  addEvent("boot", &d);
 }
 
 void loop() {
@@ -678,9 +1034,10 @@ void loop() {
   keepWifi();
 
   uint32_t now = millis();
-  if (settings.uplinkEnabled && settings.url.length() && !pending.empty() &&
-      (lastUploadMs == 0 || now - lastUploadMs >= settings.intervalS * 1000)) {
-    lastUploadMs = now;
+  if (settings.uplinkEnabled && settings.url.length() && wifiUp && (!pending.empty() || !events.empty()) &&
+      (!attempted || now - lastAttemptMs >= waitMs)) {
+    attempted = true;
+    lastAttemptMs = now;
     // The radio is shared, so scanning slows during an upload anyway. Stopping it
     // also frees the scan's result list, which TLS needs on the classic ESP32.
     scan.stop();
@@ -695,6 +1052,7 @@ void loop() {
     logf("upload %d, heap %u, largest block %u, after restart %u", lastHttpCode, heapBefore, blockBefore,
          ESP.getFreeHeap());
   }
+  rebootIfStuck(now);
   if (now - lastStatusMs >= STATUS_EVERY_MS) {
     lastStatusMs = now;
     sendStatus();

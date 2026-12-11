@@ -108,8 +108,10 @@ them out. They make gateways too.
   an HTTPS handshake. So the firmware stops scanning for each HTTPS post (about a second), then
   starts again. A tag advertising every second or two might be missed once per post. ESP32-C3 and S3
   chips don't need the gap.
-- **Memory, not storage.** If posts fail, the dongle keeps up to 400 sightings in memory and counts
-  anything after that as dropped. A power cut loses whatever hasn't been sent.
+- **Memory, not storage.** If posts fail, the dongle keeps up to 400 sightings in memory and
+  retries with backoff. Past 400 it drops the oldest. A power cut or a restart loses whatever hasn't
+  been sent, but the dongle records what happened as audit events and posts them once it can.
+  [docs/protocol.md](docs/protocol.md#retries) has the retry rules.
 - **Serial throughput.** Over USB the dongle prints every advert it keeps, at 921600 baud. About 250
   adverts a second gets through without drops.
 

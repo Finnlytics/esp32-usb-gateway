@@ -163,13 +163,14 @@ function renderStatus() {
   const wifiText = { connected: `${esc(w.ssid)} ${bars(w.rssi)}`, connecting: 'Joining…', not_configured: 'Not set up' }[w.state] || esc(w.state);
   let uplinkText = 'Not set up';
   if (u.configured && !u.enabled) uplinkText = 'Switched off';
-  else if (u.configured) uplinkText = u.last_error ? esc(u.last_error) : u.last_http_code ? `HTTP ${u.last_http_code}, ${ago(u.last_ok_ago_ms)}` : 'Waiting';
+  else if (u.configured) uplinkText = esc(postState(u, 'Waiting'));
   $('stats').innerHTML = [
     stat('Wi-Fi', wifiText, true),
     stat('IP address', esc(w.ip || 'none'), true),
     stat('Last post', uplinkText, true),
     stat('Posted', `${u.sightings_sent ?? 0} <span class="muted" style="font-size:12px">in ${u.batches_sent ?? 0} posts</span>`),
     stat('Failed posts', u.failures ?? 0),
+    stat('Rejected', u.rejected ?? 0),
     stat('Waiting to send', s.pending ?? 0),
     stat('Dropped', (s.dropped_queue ?? 0) + (s.dropped_full ?? 0)),
     stat('Free memory', `${Math.round((s.heap_free ?? 0) / 1024)} KB`),
@@ -290,9 +291,18 @@ $('saveFwd').addEventListener('click', async () => {
   toast('Saved');
 });
 
+// The last post's result, and when the next try is if it failed. Used for the dongle and the forwarder.
+function postState(u, idle) {
+  const inS = u.next_post_ms ? `${Math.ceil(u.next_post_ms / 1000)} s` : 'a moment';
+  if (u.state === 'refused') return `${u.last_error}: check the URL and key. Trying again in ${inS}`;
+  if (u.state === 'retrying') return `${u.last_error}, trying again in ${inS}`;
+  if (u.last_http_code) return `HTTP ${u.last_http_code}, ${ago(u.last_ok_ago_ms)}`;
+  return idle;
+}
+
 listen('forward-status', ({ payload: s }) => {
   if (!s.enabled) return ($('fwdStatus').textContent = 'Off');
-  const last = s.last_error ? s.last_error : s.last_http_code ? `HTTP ${s.last_http_code}, ${ago(s.last_ok_ago_ms)}` : 'Waiting for the first post';
+  const last = postState(s, 'Waiting for the first post');
   $('fwdStatus').textContent = `${last} · ${s.sightings_sent} posted · ${s.pending} waiting`;
 });
 
